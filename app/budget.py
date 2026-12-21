@@ -1,4 +1,5 @@
 from datetime import datetime
+from decimal import Decimal
 
 from flask import Blueprint, current_app, jsonify
 from flask_jwt_extended import jwt_required
@@ -7,24 +8,21 @@ from sqlalchemy import func
 
 from .auth import current_user, json_body
 from .extensions import db, mail
-from .models import Spending, utcnow
+from .models import Income, Spending, User, utcnow
+from .money import parse_amount, to_cents
 
 budget_bp = Blueprint("budget", __name__)
 
-SAVINGS_SHARE = 0.20      # 20% of income goes to savings
-SPENDABLE_SHARE = 0.80    # the remaining 80% is split below
-ESSENTIALS_SHARE = 0.50   # 50% of the spendable part
-WANTS_SHARE = 0.30        # 30% of the spendable part; the last 20% is carried over
+SAVINGS_SHARE = Decimal("0.20")      # 20% of income goes to savings
+SPENDABLE_SHARE = Decimal("0.80")    # the remaining 80% is split below
+ESSENTIALS_SHARE = Decimal("0.50")   # 50% of the spendable part
+WANTS_SHARE = Decimal("0.30")        # 30% of the spendable part; the last 20% is carried over
 
 CATEGORY_SHARES = {"essentials": ESSENTIALS_SHARE, "wants": WANTS_SHARE}
 
 
-def is_number(value):
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
-
-
 def category_limit(user, category):
-    return user.monthly_income * SPENDABLE_SHARE * CATEGORY_SHARES[category]
+    return to_cents(user.monthly_income * SPENDABLE_SHARE * CATEGORY_SHARES[category])
 
 
 def month_start():
@@ -34,7 +32,7 @@ def month_start():
 
 def month_total(user, category):
     total = (
-        db.session.query(func.coalesce(func.sum(Spending.amount), 0.0))
+        db.session.query(func.coalesce(func.sum(Spending.amount), 0))
         .filter(
             Spending.user_id == user.id,
             Spending.category == category,
@@ -42,36 +40,49 @@ def month_total(user, category):
         )
         .scalar()
     )
-    return float(total)
+    return to_cents(Decimal(str(total)))
 
 
 @budget_bp.post("/income")
 @jwt_required()
 def set_income():
+    """Set this month's income. Sending it again replaces the month, it never adds to it."""
     user = current_user()
     if not user:
         return jsonify({"error": "User not found"}), 404
 
-    income = json_body().get("income")
-    if not is_number(income) or income <= 0:
+    income = parse_amount(json_body().get("income"))
+    if income is None:
         return jsonify({"error": "Valid income is required"}), 400
 
-    spendable = income * SPENDABLE_SHARE
-    essentials = spendable * ESSENTIALS_SHARE
-    wants = spendable * WANTS_SHARE
+    # Lock the user row so two requests at once are applied one after the other.
+    user = db.session.get(User, user.id, with_for_update=True, populate_existing=True)
 
-    user.monthly_income = float(income)
-    user.savings_balance += income * SAVINGS_SHARE
-    user.previous_80_balance = spendable - essentials - wants
+    savings = to_cents(income * SAVINGS_SHARE)
+    essentials = to_cents(income * SPENDABLE_SHARE * ESSENTIALS_SHARE)
+    wants = to_cents(income * SPENDABLE_SHARE * WANTS_SHARE)
+    carried_over = income - savings - essentials - wants  # the parts always add up to the income
+
+    month = month_start().date()
+    record = Income.query.filter_by(user_id=user.id, month=month).first()
+    if record is None:
+        record = Income(user_id=user.id, month=month, amount=income, savings=Decimal("0"))
+        db.session.add(record)
+
+    user.savings_balance += savings - record.savings
+    record.amount = income
+    record.savings = savings
+    user.monthly_income = income
+    user.previous_80_balance = carried_over
     db.session.commit()
 
     return jsonify({
         "message": "Income set successfully",
-        "monthly_income": user.monthly_income,
-        "current_savings": user.savings_balance,
-        "remaining_essentials": essentials,
-        "remaining_wants": wants,
-        "previous_balance": user.previous_80_balance,
+        "monthly_income": float(user.monthly_income),
+        "current_savings": float(user.savings_balance),
+        "remaining_essentials": float(essentials),
+        "remaining_wants": float(wants),
+        "previous_balance": float(user.previous_80_balance),
     }), 200
 
 
@@ -84,14 +95,15 @@ def track_spending():
 
     data = json_body()
     category = data.get("category")
-    amount = data.get("spending")
+    raw_amount = data.get("spending")
 
-    if not category or amount is None:
+    if not category or raw_amount is None:
         return jsonify({"error": "Category and spending amount are required"}), 400
     if category not in CATEGORY_SHARES:
         return jsonify({"error": "Invalid category. Use 'essentials' or 'wants'."}), 400
-    if not is_number(amount) or amount <= 0:
-        return jsonify({"error": "Spending must be a positive number"}), 400
+    amount = parse_amount(raw_amount)
+    if amount is None:
+        return jsonify({"error": "Spending must be a positive number with at most two decimal places"}), 400
     if user.monthly_income <= 0:
         return jsonify({"error": "Set your monthly income first using /api/v1/income"}), 400
 
@@ -100,13 +112,13 @@ def track_spending():
     if spent_so_far + amount > limit and data.get("confirm") is not True:
         return jsonify({
             "message": "Warning: this would exceed your budget limit. Send confirm=true to proceed.",
-            "budget_limit": limit,
-            "spent_so_far": spent_so_far,
+            "budget_limit": float(limit),
+            "spent_so_far": float(spent_so_far),
         }), 400
 
     db.session.add(Spending(
         category=category,
-        amount=float(amount),
+        amount=amount,
         description=data.get("description"),
         user_id=user.id,
     ))
@@ -130,10 +142,10 @@ def budget_limit_monitoring():
             send_notification(user, f"{category.capitalize()} budget exceeded", limit)
 
     return jsonify({
-        "essentials_limit": result["essentials"]["limit"],
-        "wants_limit": result["wants"]["limit"],
-        "total_essentials_spending": result["essentials"]["spent"],
-        "total_wants_spending": result["wants"]["spent"],
+        "essentials_limit": float(result["essentials"]["limit"]),
+        "wants_limit": float(result["wants"]["limit"]),
+        "total_essentials_spending": float(result["essentials"]["spent"]),
+        "total_wants_spending": float(result["wants"]["spent"]),
         "essentials_exceeded": result["essentials"]["exceeded"],
         "wants_exceeded": result["wants"]["exceeded"],
     }), 200
