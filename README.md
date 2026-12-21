@@ -16,6 +16,10 @@ When a user sets a monthly income:
 | 24% of income (30% of the spendable part) | Wants limit |
 | 16% of income (the rest of the spendable part) | Carried over as the previous balance |
 
+Income is recorded once per calendar month. Sending it again in the same month replaces the earlier amount, so a retry or a correction never counts savings twice.
+
+Money is stored as `NUMERIC(14, 2)` and calculated with `Decimal`. Amounts with more than two decimal places are refused.
+
 Spending is tracked per category (essentials or wants) per calendar month. A spend that would push a category over its limit is refused with a warning unless the request includes `"confirm": true`.
 
 ## Endpoints
@@ -28,7 +32,7 @@ Everything except `/register`, `/login` and `/health` needs the header `Authoriz
 | POST | /login | Returns an access token |
 | PUT | /update-profile | Change email, password, first name or last name |
 | GET | /users | List users (admin only) |
-| POST | /api/v1/income | Set monthly income and get the budget split |
+| POST | /api/v1/income | Set this month's income and get the budget split |
 | POST | /api/v1/spending | Record spending (category, spending, optional description and confirm) |
 | GET | /api/v1/budget_limit | Limits, spending so far this month and whether each is exceeded |
 | GET | /health | Health check |
@@ -98,7 +102,8 @@ app/
   __init__.py     application factory and error handlers
   config.py       environment based settings
   extensions.py   database, JWT, mail and password hashing
-  models.py       User, Category, Spending, Budget
+  models.py       User, Income, Category, Spending, Budget
+  money.py        parsing and rounding of amounts
   auth.py         register, login, profile and user listing
   budget.py       income, spending and budget limit routes
   validators.py   email and password checks
